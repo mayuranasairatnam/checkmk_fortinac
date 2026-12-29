@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""
+Checkmk special agent for FortiNAC (REST API v2).
+
+Queries:
+  * GET /api/v2/system/local-properties/license          -> concurrent license usage
+  * GET /api/v2/system/license-management                -> license entitlements / expiry
+  * GET /api/v2/system/local-properties/software-details -> version, disk and memory
+  * GET /api/v2/settings/security/certificate-server     -> certificate expiry
+
+Authentication uses a static API bearer token generated in the FortiNAC GUI
+(System > Admin Users, with API access enabled).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import requests
+import urllib3
+
+try:  # only available when running inside a Checkmk site
+    from cmk.utils.password_store import replace_passwords
+except ImportError:  # pragma: no cover - allows standalone testing
+    replace_passwords = None  # type: ignore[assignment]
+
+# Logical section name -> API endpoint path.
+ENDPOINTS: dict[str, str] = {
+    "license": "/api/v2/system/local-properties/license",
+    "license_management": "/api/v2/system/license-management",
+    "localproperties": "/api/v2/system/local-properties/software-details",
+    "hardware": "/api/v2/system/local-properties/hardware",
+    "devices": "/api/v2/host/device-identity?start=0&count=1",
+    "certificate": "/api/v2/settings/security/certificate-server",
+    "entra_id": "/api/v2/system/remote-group",
+    # Web UI uses /actions/settings/integration/mdm (session auth); the REST API
+    # mirror below accepts the Bearer token like the other endpoints.
+    "mdm": "/api/v2/settings/integration/mdm",
+}
+
+# Sections whose endpoint may return an HTTP error (e.g. 404 when the feature
+# isn't configured, 401/403 when the token lacks permission for it) on the
+# FortiNAC appliance; these are reported as a normal "not configured" section
+# instead of failing the whole agent run.
+OPTIONAL_SECTIONS = {"entra_id", "mdm"}
+
+# Sections queried when --sections is not given; entra_id/mdm are opt-in since
+# most FortiNAC appliances don't have them configured.
+DEFAULT_SECTIONS = [name for name in ENDPOINTS if name not in OPTIONAL_SECTIONS]
+
+
+def parse_arguments(argv: list[str]) -> argparse.Namespace:
+    """
+    Parse the special agent command-line options.
+
+    Input:
+        argv: Command-line arguments excluding the executable name.
+
+    Output:
+        argparse.Namespace containing the validated options.
+
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--address", required=True, help="Host address of the FortiNAC")
+    credentials = parser.add_mutually_exclusive_group(required=True)
+    credentials.add_argument("--token-id", help="Checkmk password reference ID:FILE")
+    credentials.add_argument("--token-stdin", action="store_true", help="Read an API bearer token from stdin")
+    credentials.add_argument("--token", help="Legacy option for an API bearer token")
+    parser.add_argument("--port", type=int, default=8443, help="HTTPS port (default: 8443)")
+    parser.add_argument("--timeout", type=int, default=30, help="Request timeout in seconds")
+    parser.add_argument(
+        "--no-cert-check",
+        action="store_true",
+        help="Do not verify the TLS certificate of the FortiNAC",
+    )
+    parser.add_argument(
+        "--sections",
+        default=",".join(DEFAULT_SECTIONS),
+        help=f"Comma separated list of sections to query (default: {','.join(DEFAULT_SECTIONS)})",
+    )
+    parser.add_argument("--debug", action="store_true", help="Show tracebacks on errors")
+    return parser.parse_args(argv)
+
+
+class FortiNACHTTPError(RuntimeError):
+    """
+    FortiNAC request failure carrying the HTTP status code.
+
+    Input:
+        status_code: HTTP status code returned by the appliance.
+        message: Error description.
+
+    Output:
+        FortiNACHTTPError instance.
+
+    """
+    def __init__(self, status_code: int, message: str) -> None:
+        """
+        Initialize the FortiNACHTTPError instance.
+
+        Input:
+            status_code: HTTP status code returned by the appliance.
+            message: Error description.
+
+        Output:
+            None; initializes instance attributes for subsequent operations.
+
+        """
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class FortiNACAPI:
+    """
+    FortiNACAPI for API collection and authentication.
+
+    Input:
+        args: Parsed command-line options.
+
+    Output:
+        FortiNACAPI instance.
+
+    """
+    def __init__(self, args: argparse.Namespace) -> None:
+        """
+        Initialize the FortiNACAPI instance.
+
+        Input:
+            args: Parsed command-line options.
+
+        Output:
+            None; initializes instance attributes for subsequent operations.
+
+        """
+        host = args.address if args.port == 443 else f"{args.address}:{args.port}"
+        self._base_url = f"https://{host}"
+        self._timeout = args.timeout
+        self._verify = not args.no_cert_check
+        self._session = requests.Session()
+        self._session.headers.update(
+            {
+                "Authorization": f"Bearer {args.token}",
+                "Accept": "application/json",
+            }
+        )
+        self._session.verify = self._verify
+        if args.no_cert_check:
+            # REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE (set in Checkmk sites) would re-enable verification
+            self._session.trust_env = False
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    def get(self, path: str) -> Any:
+        """
+        Fetch and decode an API resource.
+
+        Input:
+            path: Resource path to request.
+
+        Output:
+            Decoded JSON response; raises when the request or response validation fails.
+
+        """
+        response = self._session.get(
+            f"{self._base_url}{path}",
+            timeout=self._timeout,
+            verify=self._verify,
+        )
+        if not response.ok:
+            raise FortiNACHTTPError(
+                response.status_code,
+                f"HTTP {response.status_code}",
+            )
+        try:
+            return response.json()
+        except ValueError:
+            # e.g. an HTML login/error page returned with a 2xx status
+            raise FortiNACHTTPError(
+                response.status_code,
+                "Non-JSON API response",
+            ) from None
+
+
+# Certificate metadata forwarded to the check; everything else (private keys,
+# certificate chains and detail blobs) is dropped before leaving the agent.
+CERT_METADATA_FIELDS = (
+    "name",
+    "alias",
+    "issuedTo",
+    "issuedBy",
+    "certType",
+    "appliedTo",
+    "status",
+    "expiration",
+)
+
+
+def _sanitize_certificates(payload: Any) -> Any:
+    """
+    Keep only certificate metadata needed by the checks.
+
+    Input:
+        payload: API response payload.
+
+    Output:
+        Sanitized response excluding private keys, certificate chains and detail blobs.
+
+    """
+    if not isinstance(payload, dict):
+        return payload
+    certs = payload.get("possibleCerts")
+    if not isinstance(certs, list):
+        return {"status": payload.get("status"), "errorMessage": payload.get("errorMessage")}
+    clean_certs = [
+        {field: cert.get(field) for field in CERT_METADATA_FIELDS}
+        for cert in certs
+        if isinstance(cert, dict)
+    ]
+    return {
+        "status": payload.get("status"),
+        "errorMessage": payload.get("errorMessage"),
+        "possibleCerts": clean_certs,
+    }
+
+
+# MDM metadata forwarded to the check; credentials and secrets are dropped.
+MDM_METADATA_FIELDS = (
+    "name",
+    "pluginName",
+    "serverType",
+    "poll",
+    "pollInterval",
+    "lastPoll",
+    "lastSuccessfulPoll",
+    "createDate",
+)
+
+
+def _sanitize_mdm(payload: Any) -> Any:
+    """
+    Keep only MDM metadata needed by the checks.
+
+    Input:
+        payload: API response payload.
+
+    Output:
+        Sanitized response excluding credentials and other integration secrets.
+
+    """
+    if not isinstance(payload, dict):
+        return payload
+    results = payload.get("results")
+    if not isinstance(results, list):
+        return {"status": payload.get("status"), "errorMessage": payload.get("errorMessage")}
+    clean = [
+        {field: srv.get(field) for field in MDM_METADATA_FIELDS}
+        for srv in results
+        if isinstance(srv, dict)
+    ]
+    return {
+        "status": payload.get("status"),
+        "errorMessage": payload.get("errorMessage"),
+        "results": clean,
+    }
+
+
+def _write_section(name: str, payload: Any) -> None:
+    """
+    Write one JSON section in Checkmk special agent format.
+
+    Input:
+        name: Name assigned to the object being created.
+        payload: API response payload.
+
+    Output:
+        None; writes the section header and JSON payload to standard output.
+
+    """
+    sys.stdout.write(f"<<<fortinac_{name}:sep(0)>>>\n")
+    sys.stdout.write(json.dumps(payload, default=str))
+    sys.stdout.write("\n")
+
+
+def _add_cluster_properties(api: FortiNACAPI, properties: dict, address: str) -> None:
+    """
+    Add the local appliance model and HA topology from the optional cluster API.
+
+    Input:
+        api: Authenticated FortiNAC client.
+        properties: Software details to enrich in place.
+        address: Address configured for this Checkmk host.
+
+    Output:
+        None. Copies only the matched appliance type and inferred HA mode.
+
+    """
+    try:
+        response = api.get("/api/v2/system/local-properties/cluster?nacServers=true&ncmServers=false")
+    except (FortiNACHTTPError, requests.RequestException):
+        return
+    if not isinstance(response, dict) or response.get("status") not in ("success", True):
+        return
+    rows = response.get("results")
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        return
+    matches = rows
+    if len(rows) > 1:
+        for identity in (properties.get("hostName"), address):
+            if not identity:
+                continue
+            matches = [row for row in rows if str(identity).casefold() in
+                       (str(row.get("name")).casefold(), row.get("ip"))]
+            if len(matches) == 1:
+                break
+    if len(matches) != 1:
+        return
+    node = matches[0]
+    if node.get("appliance"):
+        properties["appliance"] = node["appliance"]
+    role = str(node.get("type") or "")
+    paired = role.endswith("_SECONDARY") or any(
+        row.get("type") == role.removesuffix("_PRIMARY") + "_SECONDARY" for row in rows
+    )
+    if paired or node.get("l3HA") is True or node.get("slaveInControl") is True or node.get("failoverPrimaryIpList"):
+        properties.setdefault("haMode", "active-passive")
+    elif (len(rows) == 1 and role.endswith("_PRIMARY") and node.get("primary") is True
+          and node.get("l3HA") is False and node.get("slaveInControl") is False):
+        properties.setdefault("haMode", "standalone")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """
+    Collect Checkmk sections, forwarding device totals without individual host records.
+
+    Input:
+        argv: Command-line arguments; None uses the process arguments.
+
+    Output:
+        Process exit status; writes collected sections to stdout and diagnostics to stderr.
+
+    """
+    if replace_passwords is not None:
+        replace_passwords()
+
+    args = parse_arguments(argv if argv is not None else sys.argv[1:])
+    try:
+        if args.token_id:
+            from cmk.utils.password_store import lookup
+
+            ident, path = args.token_id.split(":", 1)
+            args.token = lookup(Path(path), ident)
+        elif args.token_stdin:
+            args.token = sys.stdin.readline().rstrip("\r\n")
+        if not args.token:
+            raise ValueError("Empty token")
+    except Exception:
+        print("FortiNAC: cannot read authentication token", file=sys.stderr)
+        return 1
+    sections = {s.strip() for s in args.sections.split(",") if s.strip()}
+    api = FortiNACAPI(args)
+
+    exit_code = 0
+    for section, path in ENDPOINTS.items():
+        if section not in sections:
+            continue
+        try:
+            payload = api.get(path)
+            if section == "devices":
+                totals = payload.get("totals") if isinstance(payload, dict) and payload.get("status") == "success" else None
+                payload = {}
+                if isinstance(totals, dict):
+                    for key in ("registered", "rogues"):
+                        group = totals.get(key)
+                        count = group.get("total") if isinstance(group, dict) else None
+                        if type(count) is int and count >= 0:
+                            payload[key] = count
+            elif section == "localproperties" and isinstance(payload, dict):
+                _add_cluster_properties(api, payload, args.address)
+            elif section == "certificate":
+                payload = _sanitize_certificates(payload)
+            elif section == "mdm":
+                payload = _sanitize_mdm(payload)
+            _write_section(section, payload)
+        except FortiNACHTTPError as exc:
+            if section == "devices":
+                _write_section(section, {"http_status": exc.status_code})
+                continue
+            if section in OPTIONAL_SECTIONS:
+                _write_section(section, {"configured": False, "http_status": exc.status_code})
+                continue
+            if args.debug:
+                raise
+            sys.stderr.write(f"Error querying {path}: {exc}\n")
+            exit_code = 1
+        except Exception as exc:  # noqa: BLE001 - one failing section must not kill the rest
+            if args.debug:
+                raise
+            sys.stderr.write(f"Error querying {path}: {exc}\n")
+            exit_code = 1
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

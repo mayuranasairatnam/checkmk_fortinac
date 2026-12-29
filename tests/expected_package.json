@@ -1,0 +1,19 @@
+{
+  "name": "check_fortinac",
+  "title": "FortiNAC",
+  "files": {
+    "cmk_addons_plugins": [
+      "fortinac/LICENSE",
+      "fortinac/agent_based/fortinac_certificate.py",
+      "fortinac/agent_based/fortinac_mdm.py",
+      "fortinac/agent_based/fortinac_remotegroup.py",
+      "fortinac/agent_based/fortinac_system.py",
+      "fortinac/graphing/fortinac.py",
+      "fortinac/libexec/agent_fortinac",
+      "fortinac/rulesets/check_parameters.py",
+      "fortinac/rulesets/special_agent.py",
+      "fortinac/server_side_calls/fortinac.py"
+    ]
+  },
+  "executable": "fortinac/libexec/agent_fortinac"
+}
