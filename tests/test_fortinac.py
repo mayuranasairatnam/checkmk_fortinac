@@ -306,6 +306,30 @@ class AgentTests(unittest.TestCase):
             section[items[0]]['lastSuccessfulPoll'] = value
             self.assertEqual(list(check(items[0], section))[-1].state, 1)
 
+    def test_device_management_perfometer(self):
+        """
+        Verify that the connector Perf-O-Meter displays the successful poll age.
+
+        Input:
+            None.
+
+        Output:
+            None. Checks the metric binding and one-hour focus range in seconds.
+
+        """
+        meters = Mock(Perfometer=SimpleNamespace)
+        with patch.dict('sys.modules', {
+            'cmk.graphing.v1': SimpleNamespace(Title=str),
+            'cmk.graphing.v1.graphs': SimpleNamespace(Graph=SimpleNamespace),
+            'cmk.graphing.v1.metrics': Mock(),
+            'cmk.graphing.v1.perfometers': meters,
+        }):
+            graphs = runpy.run_path(str(FAMILY / 'graphing/fortinac.py'))
+        meter = graphs['perfometer_fortinac_device_mgmt_age']
+        self.assertEqual(meter.segments, ['fortinac_device_mgmt_age'])
+        meters.Closed.assert_called_with(0)
+        meters.Open.assert_called_with(3600)
+
     def test_ems_cloud(self):
         """
         Verify consistent EMS type labels for nested and flat MDM records.

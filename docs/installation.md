@@ -12,11 +12,11 @@
 
 Disable the legacy FortiNAC package first if enabled.
 
-Add and enable `check_fortinac-1.0.1.mkp` in **Setup → Maintenance → Extension packages**, or run these commands as the Checkmk site user.
+Add and enable `check_fortinac-1.0.2.mkp` in **Setup → Maintenance → Extension packages**, or run these commands as the Checkmk site user.
 
 ```sh
-mkp add check_fortinac-1.0.1.mkp
-mkp enable check_fortinac 1.0.1
+mkp add check_fortinac-1.0.2.mkp
+mkp enable check_fortinac 1.0.2
 ```
 
 ## Configure the host and rule

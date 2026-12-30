@@ -19,7 +19,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B build_mkp.py
 ```
 
-The builder produces `check_fortinac-1.0.1.mkp`. Use `--version MAJOR.MINOR.PATCH`
+The builder produces `check_fortinac-1.0.2.mkp`. Use `--version MAJOR.MINOR.PATCH`
 to build another version. The builder includes only FortiNAC plug-in files and
 preserves executable permissions on the special agent.
 
@@ -33,9 +33,9 @@ means the files are identical.
 
 ```sh
 first=$(mktemp) &&
-  cp check_fortinac-1.0.1.mkp "$first" &&
+  cp check_fortinac-1.0.2.mkp "$first" &&
   python3 -B build_mkp.py &&
-  cmp "$first" check_fortinac-1.0.1.mkp &&
+  cmp "$first" check_fortinac-1.0.2.mkp &&
   rm "$first"
 ```
 

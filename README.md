@@ -6,7 +6,7 @@
 
 ---
 
-Author: **Mayuran Asairatnam** · Package: **check_fortinac** · Version: **1.0.1**
+Author: **Mayuran Asairatnam** · Package: **check_fortinac** · Version: **1.0.2**
 
 Monitor FortiNAC with a native Checkmk special agent.
 The agent runs on the Checkmk server and queries the FortiNAC REST API over HTTPS.

@@ -192,3 +192,10 @@ metric_fortinac_device_mgmt_age = Metric(
     unit=UNIT_TIME,
     color=Color.DARK_GREEN,
 )
+
+
+perfometer_fortinac_device_mgmt_age = Perfometer(
+    name="fortinac_device_mgmt_age",
+    focus_range=FocusRange(Closed(0), Open(3600)),
+    segments=["fortinac_device_mgmt_age"],
+)
