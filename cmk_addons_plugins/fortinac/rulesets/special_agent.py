@@ -20,9 +20,25 @@ from cmk.rulesets.v1.form_specs import (
 from cmk.rulesets.v1.rule_specs import SpecialAgent, Topic
 
 
+def _migrate_sections(value):
+    """
+    Remove automatic integrations from saved section selections.
+
+    Input:
+        value: Stored special agent rule.
+
+    Output:
+        Rule with only selectable sections, preserving other settings.
+
+    """
+    if not isinstance(value, dict) or not isinstance(value.get("sections"), list):
+        return value
+    return {**value, "sections": [key for key in value["sections"] if key not in ("entra_id", "mdm")]}
+
+
 def _parameter_form() -> Dictionary:
     """
-    Configure FortiNAC TLS verification and selectable sections including device totals.
+    Configure FortiNAC TLS verification and selectable sections alongside automatic integration checks.
 
     Input:
         None.
@@ -32,6 +48,7 @@ def _parameter_form() -> Dictionary:
 
     """
     return Dictionary(
+        migrate=_migrate_sections,
         title=Title("FortiNAC via REST API"),
         help_text=Help(
             "Requests data from the FortiNAC REST API v2 using an API bearer token. "
@@ -76,6 +93,7 @@ def _parameter_form() -> Dictionary:
                 required=False,
                 parameter_form=MultipleChoice(
                     title=Title("Sections to query"),
+                    help_text=Help("Entra ID, MDM and device management connectors are always queried."),
                     elements=[
                         MultipleChoiceElement(name="license", title=Title("License usage")),
                         MultipleChoiceElement(
@@ -83,7 +101,7 @@ def _parameter_form() -> Dictionary:
                         ),
                         MultipleChoiceElement(
                             name="localproperties",
-                            title=Title("Software version"),
+                            title=Title("System summary and software version"),
                         ),
                         MultipleChoiceElement(
                             name="hardware",
@@ -91,10 +109,6 @@ def _parameter_form() -> Dictionary:
                         ),
                         MultipleChoiceElement(name="devices", title=Title("Registered and rogue devices")),
                         MultipleChoiceElement(name="certificate", title=Title("Certificate")),
-                        MultipleChoiceElement(
-                            name="entra_id", title=Title("Microsoft Entra ID remote groups")
-                        ),
-                        MultipleChoiceElement(name="mdm", title=Title("MDM integrations")),
                     ],
                     prefill=DefaultValue(
                         [

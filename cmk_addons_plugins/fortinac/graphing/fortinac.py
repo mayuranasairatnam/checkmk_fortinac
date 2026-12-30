@@ -184,3 +184,11 @@ perfometer_fortinac_entra_id_groups = Perfometer(
 perfometer_fortinac_mdm_servers = Perfometer(
     name="fortinac_mdm_servers", focus_range=FocusRange(Closed(0), Open(100)), segments=["fortinac_mdm_servers"],
 )
+
+
+metric_fortinac_device_mgmt_age = Metric(
+    name="fortinac_device_mgmt_age",
+    title=Title("Age of last successful device management poll"),
+    unit=UNIT_TIME,
+    color=Color.DARK_GREEN,
+)

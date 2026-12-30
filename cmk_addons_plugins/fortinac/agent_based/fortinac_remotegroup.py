@@ -4,8 +4,8 @@ Check for the FortiNAC Microsoft Entra ID remote groups.
 
 Source: GET /api/v2/system/remote-group
 
-One service counts Microsoft Entra ID groups (``type == 1``), reports each
-group's status and checks the longest time since a reported group sync.
+One service reports linked Entra ID groups by status and checks their oldest
+sync. Groups without a source are listed separately for information.
 """
 
 from __future__ import annotations
@@ -77,6 +77,7 @@ class Section(NamedTuple):
         configured (bool).
         groups (Sequence[RemoteGroup]).
         http_status (int | None).
+        orphaned: Names of groups without a source.
 
     Output:
         Section instance.
@@ -85,11 +86,12 @@ class Section(NamedTuple):
     configured: bool
     groups: Sequence[RemoteGroup]
     http_status: int | None = None
+    orphaned: Sequence[str] = ()
 
 
 def parse_fortinac_entra_id(string_table: StringTable) -> Section | None:
     """
-    Parse Microsoft Entra ID groups from the agent payload.
+    Separate linked Microsoft Entra ID groups from records without a source.
 
     Input:
         string_table: Checkmk section rows containing the JSON agent payload.
@@ -112,10 +114,15 @@ def parse_fortinac_entra_id(string_table: StringTable) -> Section | None:
         return None
 
     groups = []
+    orphaned = []
     for entry in results:
         if not isinstance(entry, dict):
             continue
         if entry.get("type") != ENTRA_ID_TYPE:
+            continue
+        source = entry.get("groupSource")
+        if not isinstance(source, dict) or not (source.get("id") or source.get("name")):
+            orphaned.append(str(entry.get("name") or "unknown"))
             continue
         status = entry.get("sourceStatus")
         last_sync_ms = entry.get("lastSyncTime")
@@ -135,7 +142,9 @@ def parse_fortinac_entra_id(string_table: StringTable) -> Section | None:
                 members=int(sub) + int(non),
             )
         )
-    return Section(configured=True, groups=groups) if groups else None
+    if not groups and not orphaned:
+        return None
+    return Section(configured=True, groups=groups, orphaned=orphaned)
 
 
 agent_section_fortinac_entra_id = AgentSection(
@@ -152,33 +161,31 @@ def discover_fortinac_entra_id(section: Section) -> DiscoveryResult:
         section: Parsed agent data for the registered section.
 
     Output:
-        One service for all Entra ID groups or the reported configuration status.
+        One service for all Entra ID groups when configured.
 
     """
-    if section is not None:
+    if section is not None and section.configured:
         yield Service()
 
 
 def check_fortinac_entra_id(params: Mapping[str, Any], section: Section) -> CheckResult:
     """
-    Check Microsoft Entra ID synchronization.
+    Check linked groups and their oldest sync, listing orphaned groups for information.
 
     Input:
         params: Checkmk rule parameters, including the configured thresholds.
         section: Parsed agent data for the registered section.
 
     Output:
-        Yields Checkmk Result objects and metrics produced by the check or its helpers.
+        Yields status counts with per-group details, group and age metrics when available,
+        or a warning for legacy HTTP errors.
 
     """
     if not section.configured:
         yield Result(
             state=State.WARN,
-            summary=f"Not configured on FortiNAC (HTTP {section.http_status} for /api/v2/system/remote-group)",
-            details=(
-                "Configure Microsoft Entra ID remote groups on the FortiNAC appliance, "
-                "or disable the 'entra_id' section in the special agent rule."
-            ),
+            summary=f"Integration unavailable (HTTP {section.http_status})",
+            details="Check the integration settings and API permissions.",
         )
         return
 
@@ -186,19 +193,30 @@ def check_fortinac_entra_id(params: Mapping[str, Any], section: Section) -> Chec
     yield Result(state=State.OK, summary=f"Remote groups: {len(groups)}")
     yield Metric("fortinac_entra_id_groups", len(groups))
 
+    by_status: dict[int | None, list[str]] = {}
     for group in groups:
-        state = STATUS_STATE.get(group.status, State.UNKNOWN) if group.status is not None else State.UNKNOWN
-        yield Result(state=state, notice=f"{group.name}: {group.status_text}")
+        status = group.status if group.status in STATUS_TEXT else None
+        synced = render.date(group.last_sync) if group.last_sync is not None else "not reported"
+        by_status.setdefault(status, []).append(f"  {group.name} — last sync: {synced}")
 
-    not_synced = sum(1 for g in groups if g.status not in (0, None))
-    if not_synced:
-        worst = max(
-            (STATUS_STATE.get(g.status, State.UNKNOWN) for g in groups if g.status not in (0, None)),
-            key=lambda s: int(s),
+    for status in (*STATUS_TEXT, None):
+        lines = by_status.get(status)
+        if not lines:
+            continue
+        label = STATUS_TEXT.get(status, "Unknown") if status is not None else "Unknown"
+        yield Result(
+            state=STATUS_STATE[status] if status is not None else State.UNKNOWN,
+            summary=f"{label}: {len(lines)}",
+            details="\n".join([f"{label} ({len(lines)})", *lines]),
         )
-        yield Result(state=worst, summary=f"{not_synced} group(s) not synced")
-    else:
-        yield Result(state=State.OK, summary="All groups synced")
+
+    if section.orphaned:
+        count = len(section.orphaned)
+        yield Result(
+            state=State.OK,
+            summary=f"Orphaned: {count}",
+            details="\n".join([f"Orphaned ({count})", *section.orphaned]),
+        )
 
     last_syncs = [g.last_sync for g in groups if g.last_sync is not None]
     if last_syncs:
@@ -208,7 +226,7 @@ def check_fortinac_entra_id(params: Mapping[str, Any], section: Section) -> Chec
             time.time() - oldest,
             levels_upper=params.get("sync_age"),
             metric_name="fortinac_entra_id_sync_age",
-            label="Last sync",
+            label="Oldest sync",
             render_func=render.timespan,
         )
 

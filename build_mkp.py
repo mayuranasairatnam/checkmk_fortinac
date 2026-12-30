@@ -13,7 +13,7 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parent
 NAME = 'check_fortinac'
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 TITLE = 'FortiNAC'
 DESCRIPTION = 'FortiNAC HTTPS REST API monitoring for resources, licenses, certificates, Entra ID and MDM.'
 DOWNLOAD_URL = ''

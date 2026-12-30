@@ -534,6 +534,45 @@ def parse_fortinac_localproperties(string_table: StringTable) -> SoftwareSection
     return data if isinstance(data, dict) and data else None
 
 
+def _platform_properties(section: SoftwareSection) -> dict[str, str]:
+    """
+    Normalize platform information for both host labels and the system summary.
+
+    Input:
+        section: Local software and cluster properties.
+
+    Output:
+        Recognized model, deployment and HA mode values keyed by label suffix.
+
+    """
+    platform = {}
+    appliance = str(section.get("appliance") or "").strip().upper()
+    if re.fullmatch(r"FNC-(?:(?:CA|CAX|M|MX|C|A)-)?VM", appliance):
+        platform["model"] = appliance
+        platform["deployment"] = "virtual"
+    elif appliance.startswith(("FNVX", "FNVM")):
+        platform["model"] = "FNC-CAX-VM" if appliance == "FNVXCA" else "FNC-VM"
+        platform["deployment"] = "virtual"
+    else:
+        model = re.fullmatch(r"FN(?:C-)?(?:(CA|M)-?)?(\d{3,4}[A-Z])", appliance)
+        if model:
+            role, number = model.groups()
+            if role is None:
+                if number in ("500C", "600C", "700C", "500F", "600F", "700F"):
+                    role = "CA"
+                elif number in ("550C", "550F"):
+                    role = "M"
+            platform["model"] = "-".join(part for part in ("FNC", role, number) if part)
+            platform["deployment"] = "hardware"
+    mode = section.get("haMode")
+    modes = {"standalone": "standalone", "a-p": "active-passive", "a-a": "active-active",
+             "active-passive": "active-passive", "active-active": "active-active"}
+    normalized = str(mode).strip().lower().replace(" ", "-")
+    if normalized in modes:
+        platform["ha_mode"] = modes[normalized]
+    return platform
+
+
 def host_labels_fortinac(section):
     """
     Identify FortiNAC model, deployment and HA mode from local cluster properties.
@@ -547,31 +586,9 @@ def host_labels_fortinac(section):
     """
     yield HostLabel("cmk/vendor", "fortinet")
     yield HostLabel("fortinet/product", "fortinac")
-    appliance = str(section.get("appliance") or "").strip().upper()
-    if re.fullmatch(r"FNC-(?:(?:CA|CAX|M|MX|C|A)-)?VM", appliance):
-        yield HostLabel("fortinet/model", appliance)
-        yield HostLabel("fortinet/deployment", "virtual")
-    elif appliance.startswith(("FNVX", "FNVM")):
-        yield HostLabel("fortinet/model", "FNC-CAX-VM" if appliance == "FNVXCA" else "FNC-VM")
-        yield HostLabel("fortinet/deployment", "virtual")
-    else:
-        model = re.fullmatch(r"FN(?:C-)?(?:(CA|M)-?)?(\d{3,4}[A-Z])", appliance)
-        if model:
-            role, number = model.groups()
-            if role is None:
-                if number in ("500C", "600C", "700C", "500F", "600F", "700F"):
-                    role = "CA"
-                elif number in ("550C", "550F"):
-                    role = "M"
-            yield HostLabel("fortinet/model", "-".join(part for part in ("FNC", role, number) if part))
-            yield HostLabel("fortinet/deployment", "hardware")
+    for key, value in _platform_properties(section).items():
+        yield HostLabel(f"fortinet/{key}", value)
     version = section.get("productVersion")
-    mode = section.get("haMode")
-    modes = {"standalone": "standalone", "a-p": "active-passive", "a-a": "active-active",
-             "active-passive": "active-passive", "active-active": "active-active"}
-    normalized = str(mode).strip().lower().replace(" ", "-")
-    if normalized in modes:
-        yield HostLabel("fortinet/ha_mode", modes[normalized])
     match = re.match(r"[vV]?(\d+(?:\.\d+){1,2})", version.strip()) if isinstance(version, str) else None
     if match:
         yield HostLabel("fortinet/version", match.group(1))
@@ -584,49 +601,117 @@ agent_section_fortinac_localproperties = AgentSection(
 )
 
 
-def discover_fortinac_software(section: SoftwareSection) -> DiscoveryResult:
+def discover_fortinac_version(section: SoftwareSection) -> DiscoveryResult:
     """
-    Discover services for FortiNAC software information.
+    Discover the independent FortiNAC software version service.
 
     Input:
-        section: Parsed agent data for the registered section.
+        section: Local FortiNAC software properties.
 
     Output:
-        One Systeminfo service if productVersion is present.
+        Yields one service when a software version is reported.
 
     """
     if section.get("productVersion"):
         yield Service()
 
 
-def check_fortinac_software(section: SoftwareSection) -> CheckResult:
+def check_fortinac_version(section: SoftwareSection) -> CheckResult:
     """
-    Check FortiNAC software information.
+    Report the FortiNAC software version and optional build label.
 
     Input:
-        section: Parsed agent data for the registered section.
+        section: Local FortiNAC software properties.
 
     Output:
-        Yields Checkmk Result objects with monitoring states and diagnostic details.
+        Yields the version or UNKNOWN when the version is missing.
 
     """
-    version = section.get("productVersion")
-    if not version:
+    version = str(section.get("productVersion") or "").strip()
+    if version.lower() in ("", "unknown", "none", "n/a", "-"):
         yield Result(state=State.UNKNOWN, summary="No software version reported")
         return
-
     build = section.get("productBuildLabel")
-    summary = f"Version: {version}" + (f" {build}" if build else "")
-    yield Result(state=State.OK, summary=summary)
+    yield Result(state=State.OK, summary=f"Version: {version}" + (f" {build}" if build else ""))
 
-    for label, key in (
-        ("Product", "productName"),
-        ("OS", "os"),
-        ("Host name", "hostName"),
-        ("API version", "apiVersion"),
+
+check_plugin_fortinac_version = CheckPlugin(
+    name="fortinac_version",
+    sections=["fortinac_localproperties"],
+    service_name="FortiNAC System Version",
+    discovery_function=discover_fortinac_version,
+    check_function=check_fortinac_version,
+)
+
+
+def _summary_fields(section: SoftwareSection) -> dict[str, str]:
+    """
+    Select available appliance identity and HA fields reported by FortiNAC.
+
+    Input:
+        section: Local FortiNAC properties enriched with matched cluster data.
+
+    Output:
+        Ordered summary labels and values without unavailable fields.
+
+    """
+    platform = _platform_properties(section)
+    modes = {"standalone": "Stand Alone", "active-passive": "Active-Passive", "active-active": "Active-Active"}
+    fields = (
+        ("Hostname", section.get("hostName")),
+        ("Platform Model", platform.get("model") or section.get("appliance")),
+        ("SN", section.get("serialNumber") or section.get("serial")),
+        ("HA", modes.get(platform.get("ha_mode", ""), section.get("haMode"))),
+        ("HA SN", section.get("haPeerSerial")),
+    )
+    return {key: value.strip() for key, value in fields
+            if isinstance(value, str) and value.strip().lower() not in ("", "unknown", "none", "n/a", "-")}
+
+
+def discover_fortinac_software(section: SoftwareSection) -> DiscoveryResult:
+    """
+    Discover the FortiNAC system summary independently of software version.
+
+    Input:
+        section: Local FortiNAC properties and optional cluster data.
+
+    Output:
+        Yields one service when identity or HA information is available.
+
+    """
+    if _summary_fields(section):
+        yield Service()
+
+
+def check_fortinac_software(section: SoftwareSection) -> CheckResult:
+    """
+    Summarize the FortiNAC system identity and HA configuration.
+
+    Input:
+        section: Local FortiNAC properties and optional cluster data.
+
+    Output:
+        Yields the identity summary and details or UNKNOWN if all identity fields are missing.
+
+    """
+    fields = _summary_fields(section)
+    if not fields:
+        yield Result(state=State.UNKNOWN, summary="System information unavailable")
+        return
+    platform = _platform_properties(section)
+    labels = {"SN": "Serial Number", "HA": "HA Mode", "HA SN": "HA peer serial number"}
+    summary = [f"{key}: {value}" for key, value in fields.items()]
+    details = [f"{labels.get(key, key)}: {value}" for key, value in fields.items()]
+    for key, value in (
+        ("Deployment", platform.get("deployment")),
+        ("Node type", section.get("nodeType")),
+        ("Product", section.get("productName")),
+        ("OS", section.get("os")),
+        ("API version", section.get("apiVersion")),
     ):
-        if section.get(key):
-            yield Result(state=State.OK, notice=f"{label}: {section[key]}")
+        if value:
+            details.append(f"{key}: {value}")
+    yield Result(state=State.OK, summary=", ".join(summary), details="\n".join(details))
 
 
 check_plugin_fortinac_software = CheckPlugin(

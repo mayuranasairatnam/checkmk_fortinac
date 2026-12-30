@@ -40,22 +40,16 @@ ENDPOINTS: dict[str, str] = {
     # Web UI uses /actions/settings/integration/mdm (session auth); the REST API
     # mirror below accepts the Bearer token like the other endpoints.
     "mdm": "/api/v2/settings/integration/mdm",
+    "device_mgmt": "/api/v2/settings/integration/device-mgmt-api",
 }
 
-# Sections whose endpoint may return an HTTP error (e.g. 404 when the feature
-# isn't configured, 401/403 when the token lacks permission for it) on the
-# FortiNAC appliance; these are reported as a normal "not configured" section
-# instead of failing the whole agent run.
-OPTIONAL_SECTIONS = {"entra_id", "mdm"}
-
-# Sections queried when --sections is not given; entra_id/mdm are opt-in since
-# most FortiNAC appliances don't have them configured.
-DEFAULT_SECTIONS = [name for name in ENDPOINTS if name not in OPTIONAL_SECTIONS]
+AUTOMATIC_SECTIONS = {"entra_id", "mdm", "device_mgmt"}
+DEFAULT_SECTIONS = [name for name in ENDPOINTS if name not in AUTOMATIC_SECTIONS]
 
 
 def parse_arguments(argv: list[str]) -> argparse.Namespace:
     """
-    Parse the special agent command-line options.
+    Parse command-line options for additional sections and connection settings.
 
     Input:
         argv: Command-line arguments excluding the executable name.
@@ -80,7 +74,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--sections",
         default=",".join(DEFAULT_SECTIONS),
-        help=f"Comma separated list of sections to query (default: {','.join(DEFAULT_SECTIONS)})",
+        help=f"Comma separated list of sections in addition to Entra ID, MDM and device management (default: {','.join(DEFAULT_SECTIONS)})",
     )
     parser.add_argument("--debug", action="store_true", help="Show tracebacks on errors")
     return parser.parse_args(argv)
@@ -228,6 +222,8 @@ def _sanitize_certificates(payload: Any) -> Any:
 
 # MDM metadata forwarded to the check; credentials and secrets are dropped.
 MDM_METADATA_FIELDS = (
+    "type",
+    "id",
     "name",
     "pluginName",
     "serverType",
@@ -241,30 +237,43 @@ MDM_METADATA_FIELDS = (
 
 def _sanitize_mdm(payload: Any) -> Any:
     """
-    Keep only MDM metadata needed by the checks.
+    Keep connector types and normalize direct and nested MDM polling details.
 
     Input:
         payload: API response payload.
 
     Output:
-        Sanitized response excluding credentials and other integration secrets.
+        Named MDM records with only allowlisted metadata and polling timestamps.
 
     """
-    if not isinstance(payload, dict):
-        return payload
-    results = payload.get("results")
-    if not isinstance(results, list):
-        return {"status": payload.get("status"), "errorMessage": payload.get("errorMessage")}
-    clean = [
-        {field: srv.get(field) for field in MDM_METADATA_FIELDS}
-        for srv in results
-        if isinstance(srv, dict)
-    ]
-    return {
-        "status": payload.get("status"),
-        "errorMessage": payload.get("errorMessage"),
-        "results": clean,
-    }
+    clean = []
+    rows = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return {"results": clean}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if "details" in row and "poll" not in row and "pluginName" not in row:
+            kind = row.get("type")
+            details = row["details"]
+            if kind not in ("FORTINET_EMS_MDM", "MICROSOFT_INTUNE_MDM") or not isinstance(details, dict):
+                continue
+            row = {
+                "id": row.get("id"),
+                "name": row.get("name"),
+                "pluginName": kind,
+                "poll": details.get("poll", True),
+                "pollInterval": details.get("registrationInterval"),
+                "lastPoll": details.get("lastPoll"),
+                "lastSuccessfulPoll": details.get("lastSuccessfulPoll"),
+            }
+        if not (row.get("name") or row.get("pluginName")):
+            continue
+        record = {key: row[key] for key in MDM_METADATA_FIELDS if isinstance(row.get(key), (str, int, float))}
+        if "id" not in record and isinstance(row.get("dbid"), (int, str)):
+            record["id"] = row["dbid"]
+        clean.append(record)
+    return {"results": clean}
 
 
 def _write_section(name: str, payload: Any) -> None:
@@ -286,15 +295,15 @@ def _write_section(name: str, payload: Any) -> None:
 
 def _add_cluster_properties(api: FortiNACAPI, properties: dict, address: str) -> None:
     """
-    Add the local appliance model and HA topology from the optional cluster API.
+    Enrich local system identity and HA topology from the optional cluster API.
 
     Input:
         api: Authenticated FortiNAC client.
         properties: Software details to enrich in place.
-        address: Address configured for this Checkmk host.
+        address: Checkmk address used only to select a FortiNAC node.
 
     Output:
-        None. Copies only the matched appliance type and inferred HA mode.
+        None. Adds FortiNAC node identity, model, role, HA mode and an unambiguous peer serial in place.
 
     """
     try:
@@ -318,9 +327,22 @@ def _add_cluster_properties(api: FortiNACAPI, properties: dict, address: str) ->
     if len(matches) != 1:
         return
     node = matches[0]
+    for target, source in (("hostName", "hostName"), ("hostName", "name"),
+                           ("serialNumber", "serialNumber"),
+                           ("serialNumber", "serial"), ("nodeType", "type")):
+        value = node.get(source)
+        if not properties.get(target) and isinstance(value, str) and value.strip():
+            properties[target] = value.strip()
     if node.get("appliance"):
         properties["appliance"] = node["appliance"]
     role = str(node.get("type") or "")
+    if len(rows) == 2 and role.endswith(("_PRIMARY", "_SECONDARY")):
+        peer = next(row for row in rows if row is not node)
+        base, side = role.rsplit("_", 1)
+        opposite = "SECONDARY" if side == "PRIMARY" else "PRIMARY"
+        serial = peer.get("serialNumber") or peer.get("serial")
+        if peer.get("type") == f"{base}_{opposite}" and isinstance(serial, str) and serial.strip():
+            properties["haPeerSerial"] = serial.strip()
     paired = role.endswith("_SECONDARY") or any(
         row.get("type") == role.removesuffix("_PRIMARY") + "_SECONDARY" for row in rows
     )
@@ -331,9 +353,53 @@ def _add_cluster_properties(api: FortiNACAPI, properties: dict, address: str) ->
         properties.setdefault("haMode", "standalone")
 
 
+def _paged_results(api: FortiNACAPI, path: str) -> dict[str, Any]:
+    """
+    Collect all automatic integration pages before filtering.
+
+    Input:
+        api: Authenticated FortiNAC client.
+        path: Collection endpoint without query parameters.
+
+    Output:
+        Combined results, or an empty mapping for invalid or incomplete pages.
+        Request errors propagate to the agent's integration error handler.
+
+    """
+    rows = []
+    seen = set()
+    expected = None
+    url = path
+    while True:
+        page = api.get(url)
+        if not isinstance(page, dict) or page.get("status") in ("error", "failed", False):
+            return {}
+        batch = page.get("results")
+        if not isinstance(batch, list) or not batch:
+            return {}
+        if expected is None:
+            expected = page.get("filtered", page.get("total", len(batch)))
+            if not isinstance(expected, int):
+                return {}
+        for row in batch:
+            if not isinstance(row, dict):
+                return {}
+            identifier = row.get("id", row.get("dbid"))
+            if identifier is not None:
+                if identifier in seen:
+                    return {}
+                seen.add(identifier)
+        rows.extend(batch)
+        if len(rows) == expected:
+            return {"results": rows}
+        if len(rows) > expected:
+            return {}
+        url = f"{path}?start={len(rows)}&count={min(100, expected - len(rows))}"
+
+
 def main(argv: list[str] | None = None) -> int:
     """
-    Collect Checkmk sections, forwarding device totals without individual host records.
+    Collect selected sections and report connector types and polling metadata across all pages.
 
     Input:
         argv: Command-line arguments; None uses the process arguments.
@@ -359,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         print("FortiNAC: cannot read authentication token", file=sys.stderr)
         return 1
-    sections = {s.strip() for s in args.sections.split(",") if s.strip()}
+    sections = AUTOMATIC_SECTIONS | {s.strip() for s in args.sections.split(",") if s.strip()}
     api = FortiNACAPI(args)
 
     exit_code = 0
@@ -367,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         if section not in sections:
             continue
         try:
-            payload = api.get(path)
+            payload = _paged_results(api, path) if section in AUTOMATIC_SECTIONS else api.get(path)
             if section == "devices":
                 totals = payload.get("totals") if isinstance(payload, dict) and payload.get("status") == "success" else None
                 payload = {}
@@ -381,15 +447,32 @@ def main(argv: list[str] | None = None) -> int:
                 _add_cluster_properties(api, payload, args.address)
             elif section == "certificate":
                 payload = _sanitize_certificates(payload)
-            elif section == "mdm":
-                payload = _sanitize_mdm(payload)
+            elif section in AUTOMATIC_SECTIONS:
+                if not isinstance(payload, dict) or payload.get("status") in ("error", "failed", False):
+                    continue
+                rows = payload.get("results")
+                if not isinstance(rows, list):
+                    continue
+                if section == "entra_id":
+                    rows = [row for row in rows if isinstance(row, dict) and row.get("type") == 1]
+                    payload = {"results": rows}
+                elif section == "device_mgmt":
+                    fields = ("dbid", "name", "type", "apiType", "apiVersion", "authType", "networks",
+                              "enabled", "pollInterval", "lastPoll", "lastSuccessfulPoll")
+                    payload = {"results": [
+                        {key: row[key] for key in fields if isinstance(row.get(key), (str, int, float))}
+                        for row in rows if isinstance(row.get("name"), str) and row["name"].strip()
+                    ]}
+                else:
+                    payload = _sanitize_mdm(payload)
+                if not payload["results"]:
+                    continue
             _write_section(section, payload)
         except FortiNACHTTPError as exc:
             if section == "devices":
                 _write_section(section, {"http_status": exc.status_code})
                 continue
-            if section in OPTIONAL_SECTIONS:
-                _write_section(section, {"configured": False, "http_status": exc.status_code})
+            if section in AUTOMATIC_SECTIONS and not args.debug:
                 continue
             if args.debug:
                 raise
@@ -398,6 +481,8 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - one failing section must not kill the rest
             if args.debug:
                 raise
+            if section in AUTOMATIC_SECTIONS and isinstance(exc, requests.RequestException):
+                continue
             sys.stderr.write(f"Error querying {path}: {exc}\n")
             exit_code = 1
 

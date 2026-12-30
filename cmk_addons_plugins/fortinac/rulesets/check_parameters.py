@@ -284,7 +284,7 @@ rule_spec_fortinac_mdm = CheckParameters(
     title=Title("FortiNAC MDM integrations"),
     topic=Topic.NETWORKING,
     parameter_form=_mdm_form,
-    condition=HostCondition(),
+    condition=HostAndItemCondition(item_title=Title("MDM integration type and name")),
 )
 
 

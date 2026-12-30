@@ -6,7 +6,7 @@
 
 ---
 
-Author: **Mayuran Asairatnam** · Package: **check_fortinac** · Version: **1.0.0**
+Author: **Mayuran Asairatnam** · Package: **check_fortinac** · Version: **1.0.1**
 
 Monitor FortiNAC with a native Checkmk special agent.
 The agent runs on the Checkmk server and queries the FortiNAC REST API over HTTPS.
@@ -16,7 +16,8 @@ The agent runs on the Checkmk server and queries the FortiNAC REST API over HTTP
 | Service | Measurements and status |
 | --- | --- |
 | FortiNAC Registered and Rogue Devices | Registered and rogue device totals |
-| FortiNAC System Summary | FortiNAC software information |
+| FortiNAC System Summary | FortiNAC hostname, platform model, serial number, HA mode and optional peer serial number |
+| FortiNAC System Version | Software version and build label |
 | FortiNAC CPU utilization | CPU usage across the reported servers |
 | FortiNAC Memory usage | Memory usage across the reported servers |
 | FortiNAC Disk usage &lt;disk&gt; | Disk space utilization per discovered disk |
@@ -25,7 +26,12 @@ The agent runs on the Checkmk server and queries the FortiNAC REST API over HTTP
 | FortiNAC License Summary | License entitlements and expiry |
 | FortiNAC Certificate &lt;certificate&gt; | Certificate expiry |
 | FortiNAC Microsoft Entra ID | Remote-group integration and synchronization age |
-| FortiNAC MDM | Integration and synchronization age |
+| FortiNAC <code>&lt;MDM type&gt; &lt;name&gt;</code> | Polling status and last successful poll age for each MDM integration, including FortiEMS Cloud and Intune |
+
+The agent automatically queries Microsoft Entra ID, MDM and device management
+connectors. Each named device management connector gets its own service, such
+as **FortiNAC FortiLAN FortiEdge Cloud**. See [endpoint availability](docs/authentication.md#api-endpoints).
+See [discovery requirements](docs/monitoring.md#deployment-and-feature-support).
 
 ## Authentication methods
 
@@ -36,7 +42,7 @@ Generate a bearer token for a FortiNAC administrator with API access to the sele
 1. Build the MKP or obtain it from the release.
 2. Add and enable it under **Setup → Maintenance → Extension packages**.
 3. Configure the host for API integrations and create a **FortiNAC** special-agent rule.
-4. Enter the API token, select the sections to query, activate changes and run service discovery.
+4. Enter the API token, select additional sections, activate changes and run service discovery.
 
 See [installation](docs/installation.md) for upgrading from the previous package, connection defaults and credential handling.
 

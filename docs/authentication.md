@@ -6,7 +6,7 @@
 
 In FortiNAC **System → Admin Users**, select a dedicated administrator
 with API access. Grant read permissions for the selected sections and
-generate a bearer token. Microsoft Entra ID and MDM are optional.
+generate a bearer token. Grant read access to the Entra ID, MDM and device management endpoints for configured integrations.
 
 ## Authentication methods
 
@@ -32,7 +32,13 @@ The agent uses GET for the selected paths.
 | Hardware | `/api/v2/system/local-properties/hardware` |
 | Certificates | `/api/v2/settings/security/certificate-server` |
 | Microsoft Entra ID | `/api/v2/system/remote-group` |
-| MDM | `/api/v2/settings/integration/mdm` |
+| MDM, including FortiEMS Cloud and Intune when returned | `/api/v2/settings/integration/mdm` |
+| Device management connectors | `/api/v2/settings/integration/device-mgmt-api` |
+
+The device management REST path is provisional. Verify bearer access on the
+target appliance. The GUI route under `/actions/` uses a browser session.
+The agent forwards only connector identity, API type and version, authentication
+type, network names, enabled state and polling metadata.
 
 ## Error handling and credential protection
 
@@ -44,6 +50,6 @@ code 1 after the remaining selected sections have been attempted.
 ## Troubleshooting
 
 For HTTP 401 or 403, check the token and the administrator's permissions.
-For Entra ID and MDM, the agent reports HTTP errors as `configured: false`
-with the HTTP status. If an enabled integration appears unconfigured,
-check the status and permissions before changing the integration.
+The agent always queries Entra ID, MDM and device management connectors. In normal mode, HTTP errors and
+timeouts omit the affected section without failing the other checks. Use
+`--debug` to investigate missing integration data.

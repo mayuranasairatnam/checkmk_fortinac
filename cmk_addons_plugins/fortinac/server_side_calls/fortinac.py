@@ -6,7 +6,7 @@ from cmk.server_side_calls.v1 import Secret, SpecialAgentCommand, SpecialAgentCo
 
 def commands(params, host_config):
     """
-    Build a FortiNAC command from the special-agent rule and host address.
+    Build a FortiNAC command while preserving explicit empty section selections.
 
     Input:
         params: FortiNAC rule parameters, including the tls choice and the API token reference.
@@ -27,7 +27,7 @@ def commands(params, host_config):
         args.extend(['--timeout', str(params['timeout'])])
     if params.get("tls", "verify") == "skip":
         args.append('--no-cert-check')
-    if params.get('sections'):
+    if 'sections' in params:
         args.extend(['--sections', ','.join(params['sections'])])
     yield SpecialAgentCommand(command_arguments=args)
 
